@@ -1,0 +1,51 @@
+rules_version = '2';
+
+/* =========================================================================
+   ARQUIVO OPCIONAL — o app NÃO precisa dele hoje.
+
+   O Firebase Storage passou a exigir plano pago (Blaze) em projetos novos,
+   então as fotos são guardadas na coleção `fotos` do Firestore. Veja
+   src/lib/fotos.js. Este arquivo fica guardado para o dia em que você
+   ativar o Storage e quiser migrar as fotos para lá.
+
+   Portal Cidadão — regras do Storage (fotos)
+
+   As fotos são públicas para leitura: são a evidência do portal e precisam
+   abrir para quem não tem conta. O envio é restrito e limitado em tamanho.
+
+   Publicar: firebase deploy --only storage
+   ========================================================================= */
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function autenticado() {
+      return request.auth != null;
+    }
+
+    function ehImagem() {
+      return request.resource.contentType.matches('image/.*');
+    }
+
+    /* 3 MB é folgado: o app já reduz a foto no aparelho antes de enviar
+       (src/lib/imagem.js), normalmente para menos de 300 KB. O limite serve
+       contra abuso, não contra o uso normal. */
+    function tamanhoOk() {
+      return request.resource.size < 3 * 1024 * 1024;
+    }
+
+    match /obras/{obraId}/{arquivo} {
+      allow read: if true;
+      allow write: if autenticado() && ehImagem() && tamanhoOk();
+    }
+
+    match /denuncias/{arquivo} {
+      allow read: if true;
+      allow write: if autenticado() && ehImagem() && tamanhoOk();
+    }
+
+    match /{caminho=**} {
+      allow read, write: if false;
+    }
+  }
+}

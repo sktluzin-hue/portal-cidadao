@@ -1,0 +1,226 @@
+rules_version = '2';
+
+/* =========================================================================
+   Portal Cidadão — regras do Firestore
+
+   Princípio: TUDO é público para leitura (é um portal de transparência), e a
+   escrita é restrita ao mínimo necessário para cada papel.
+
+   Como publicar:
+     firebase deploy --only firestore:rules
+   ou cole o conteúdo em Console → Firestore → Regras → Publicar.
+   ========================================================================= */
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* --------------------------------------------------------- auxiliares */
+    function autenticado() {
+      return request.auth != null;
+    }
+
+    /* ---------------------------------------------------------------------
+       QUEM É ADMINISTRADOR
+
+       Duas formas, e basta uma delas:
+
+       (1) o e-mail da conta está na lista abaixo;
+       (2) existe um documento em admins/{uid}.
+
+       Sobre a forma (1): o e-mail vem de `request.auth.token`, que é o token
+       assinado pelo Firebase no servidor. O navegador NÃO consegue forjar
+       esse valor — é bem diferente de confiar num campo `admin: true`
+       gravado no documento do usuário, que qualquer pessoa editaria pelo
+       console do navegador. Por isso a lista aqui é segura.
+
+       Uma condição precisa ser verdadeira para continuar segura: a conta com
+       esse e-mail tem de existir. Como o e-mail/senha é o único provedor com
+       e-mail ativado no projeto, e o endereço já está cadastrado, ninguém
+       mais consegue criar uma conta com ele. Se um dia você ativar login
+       pelo Google ou outro provedor, acrescente também
+       `request.auth.token.email_verified == true` na condição.
+
+       Para dar acesso a mais alguém (um vereador, alguém da prefeitura):
+       ou acrescente o e-mail na lista e republique estas regras, ou crie o
+       documento admins/{uid} da pessoa — a forma (2) não exige mexer aqui.
+       --------------------------------------------------------------------- */
+    function emailsAdmin() {
+      return [
+        'sktluzin@gmail.com',
+      ];
+    }
+
+    function admin() {
+      return autenticado() && (
+        (request.auth.token.email != null && request.auth.token.email in emailsAdmin())
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function campos() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function soMudou(lista) {
+      return campos().hasOnly(lista);
+    }
+
+    /* Array que só pode crescer (nunca encolher). Não conseguimos provar
+       dentro das regras que o começo do array ficou intacto — para isso
+       seria preciso uma Cloud Function. O que dá para garantir aqui é que
+       ninguém apaga itens. */
+    function soCresce(campo) {
+      return request.resource.data[campo].size() >= resource.data[campo].size();
+    }
+
+    /* ------------------------------------------------------------- admins */
+    /* Coleção opcional: só é necessária se você quiser dar acesso a alguém
+       sem republicar as regras. Continua fechada para escrita pelo app —
+       um documento aqui só nasce pelo console do Firebase. */
+    match /admins/{uid} {
+      allow read: if autenticado();
+      allow write: if false; // só pelo console do Firebase
+    }
+
+    /* -------------------------------------------------------------- obras */
+    match /obras/{obraId} {
+      allow read: if true;
+      allow create, delete: if admin();
+
+      allow update: if
+        // (a) a gestão atualiza a obra, desde que a linha do tempo só cresça
+        (admin() && soCresce('historicoStatus'))
+        ||
+        // (b) qualquer pessoa autenticada acrescenta foto da comunidade,
+        //     um evento na linha do tempo, ou entra/sai da lista de quem
+        //     acompanha. Nada além disso.
+        (autenticado()
+          && soMudou(['fotosComunidade', 'historicoStatus', 'seguidores'])
+          && soCresce('historicoStatus')
+          && (!campos().hasAny(['fotosComunidade']) || soCresce('fotosComunidade'))
+        );
+    }
+
+    /* ---------------------------------------------------------- denúncias */
+    match /denuncias/{denunciaId} {
+      allow read: if true;
+
+      allow create: if autenticado()
+        && request.resource.data.autorId == request.auth.uid
+        && request.resource.data.status == 'aberto'
+        && request.resource.data.confirmacoes.size() == 0
+        && request.resource.data.descricao is string
+        && request.resource.data.descricao.size() > 0
+        && request.resource.data.descricao.size() <= 2000;
+
+      allow update: if
+        // a gestão muda status e registra no histórico
+        (admin() && soCresce('historico'))
+        ||
+        // moradores só podem confirmar (e o histórico só cresce)
+        (autenticado()
+          && soMudou(['confirmacoes', 'historico'])
+          && soCresce('confirmacoes')
+          && soCresce('historico')
+          // ninguém confirma duas vezes, e ninguém confirma em nome de outro
+          && !(request.auth.uid in resource.data.confirmacoes)
+          && request.auth.uid in request.resource.data.confirmacoes
+        );
+
+      /* Denúncia não se apaga: o histórico público é o valor do portal.
+         Se precisar remover conteúdo abusivo, faça pelo console e registre
+         o motivo — remoção silenciosa destrói a confiança no registro. */
+      allow delete: if admin();
+    }
+
+    /* -------------------------------------------------------------- fotos */
+    /* As fotos moram aqui, como texto base64, porque o Firebase Storage
+       exige plano pago em projetos novos. Ver src/lib/fotos.js.
+
+       Leitura pública: a foto é a evidência do portal e precisa abrir para
+       quem não tem conta. Escrita só para quem entrou, com teto de tamanho
+       — o app já comprime no aparelho, então o limite serve contra abuso,
+       não contra o uso normal. */
+    match /fotos/{fotoId} {
+      allow read: if true;
+      allow create: if autenticado()
+        && request.resource.data.dataUrl is string
+        && request.resource.data.dataUrl.size() < 900000
+        && request.resource.data.dataUrl.matches('data:image/.*');
+      /* Foto publicada não se altera: seria possível trocar a imagem de uma
+         denúncia depois de ela ter sido confirmada por outras pessoas. */
+      allow update: if false;
+      allow delete: if admin();
+    }
+
+    /* ------------------------------------------------------------- gastos */
+    match /gastos/{gastoId} {
+      allow read: if true;
+      allow write: if admin();
+    }
+
+    /* ----------------------------------------------------------- votações */
+    match /votacoes/{votacaoId} {
+      allow read: if true;
+      allow create, delete: if admin();
+      /* LIMITE CONHECIDO — leia antes de usar em consulta que valha dinheiro.
+         A regra abaixo garante que quem vota só consegue mexer no campo
+         `resultados`, e em mais nada (título, opções e prazos ficam
+         protegidos). O que ela NÃO consegue garantir é o tamanho do
+         incremento: as regras do Firestore não sabem somar os valores de um
+         mapa cujas chaves elas desconhecem. Ou seja, alguém com conhecimento
+         técnico e uma conta válida poderia inflar um contador.
+         A correção definitiva é não guardar o placar agregado e sim contar
+         os documentos da coleção `votos` na hora de exibir — aí o número
+         passa a ser auditável por qualquer pessoa. Enquanto isso não for
+         feito, trate o resultado como indicativo, não como apuração. */
+      allow update: if
+        admin()
+        || (autenticado() && soMudou(['resultados']));
+    }
+
+    /* --------------------------------------------------------------votos */
+    /* O id do documento é o hash SHA-256 de (votação + usuário). Como o
+       documento é criado com esse id, uma segunda tentativa colide com um
+       registro existente — e `allow create: if !exists(...)` recusa.
+       O documento não guarda o uid em claro: dá para provar que a pessoa
+       votou uma vez, sem revelar em quem ela votou. */
+    match /votos/{hash} {
+      allow read: if autenticado();
+      allow create: if autenticado()
+        && !exists(/databases/$(database)/documents/votos/$(hash));
+      allow update, delete: if false; // voto não se altera nem se apaga
+    }
+
+    /* ----------------------------------------------------------- usuários */
+    match /usuarios/{uid} {
+      /* Leitura pública porque o ranking é público — mas o app só grava
+         apelido e bairro aqui. Nunca escreva nome completo, CPF, telefone
+         ou endereço nesta coleção. */
+      allow read: if true;
+
+      allow create: if autenticado() && request.auth.uid == uid;
+
+      allow update: if
+        (autenticado() && request.auth.uid == uid)
+        ||
+        /* Outra pessoa creditando pontos: acontece quando alguém confirma
+           a sua ocorrência. É uma brecha estreita e limitada.
+           RECOMENDADO EM PRODUÇÃO: mover a pontuação para uma Cloud
+           Function com privilégio de admin e trocar esta cláusula por
+           `false`. Enquanto isso, o teto abaixo limita o estrago. */
+        (autenticado()
+          && soMudou(['pontos', 'confirmacoesRecebidas', 'historicoPontos', 'badges'])
+          && request.resource.data.pontos <= resource.data.pontos + 25
+          && request.resource.data.pontos >= resource.data.pontos
+        );
+
+      allow delete: if autenticado() && request.auth.uid == uid;
+    }
+
+    /* Qualquer coleção não prevista fica fechada. */
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

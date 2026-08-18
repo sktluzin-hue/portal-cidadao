@@ -1,0 +1,43 @@
+# ===========================================================================
+# Portal Cidadão — configuração da Netlify
+#
+# O redirect abaixo é OBRIGATÓRIO. Sem ele, o site funciona quando a pessoa
+# entra pela home e navega clicando, mas dá "Página não encontrada" se ela
+# digitar /obras direto ou receber um link de uma ocorrência pelo WhatsApp.
+#
+# Motivo: este é um app de página única. Só existe o index.html — o resto das
+# rotas é desenhado no navegador. Sem a regra, a Netlify procura um arquivo
+# chamado "obras" no servidor, não acha, e devolve 404.
+# ===========================================================================
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Toda rota cai no index.html, e o app resolve a partir daí.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Os arquivos em /assets têm hash no nome: quando o conteúdo muda, o nome
+# muda. Por isso podem ficar em cache para sempre, sem risco de a pessoa
+# ver uma versão velha.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "SAMEORIGIN"
+    # A câmera e a localização são usadas pelo próprio app (foto da
+    # ocorrência e marcação do ponto). Nenhum site de terceiros embutido
+    # na página consegue pedir esses acessos.
+    Permissions-Policy = "geolocation=(self), camera=(self), microphone=()"
